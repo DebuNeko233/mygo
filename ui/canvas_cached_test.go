@@ -50,6 +50,31 @@ func TestCanvasDrawCachedUpdates(t *testing.T) {
 	}
 }
 
+// Cached text keeps its pixels without invalidating an unchanged canvas even
+// when its scene owns glyph bitmaps for later capture by another renderer.
+func TestCanvasDrawCachedKeepsTextWithoutRedrawing(t *testing.T) {
+	cv := NewCanvas(160, 40)
+	tt := coreNewTester(func(c *context) {
+		coreBox(c).Size(160, 40).Draw(func(p *Painter, r Rect) {
+			cv.DrawCached(p, func(cp *Painter) {
+				cp.Text(4, 24, "Cached lyrics", 20, RGB(200, 0, 0))
+			})
+			p.Image(cv.Bitmap(), r, FillBox)
+		})
+	}, 160, 40)
+	want := tt.Image()
+	version := cv.img.Version()
+	for range 3 {
+		tt.Frame()
+		if cv.img.Version() != version {
+			t.Fatal("unchanged cached text was rendered anew")
+		}
+		if diff := sameImage(want, tt.Image()); diff != "" {
+			t.Fatal(diff)
+		}
+	}
+}
+
 // A cached effect must keep the same input resolution and inset as an uncached
 // effect, even when the element is transformed and the window changes scale.
 func TestCachedEffectKeepsPixelScale(t *testing.T) {
