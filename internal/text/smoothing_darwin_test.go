@@ -32,7 +32,7 @@ func TestDarwinGlyphSmoothing(t *testing.T) {
 					f := *g.Font
 					f.shaded = smoothing
 					ink := func(shade Shade) (n int) {
-						img := s.Glyph(&f, g.ID, scale, 0, shade, false)
+						img := s.Glyph(&f, g.ID, scale, 0, shade, false, true)
 						if !img.OK || img.Colored {
 							t.Fatal("missing monochrome glyph")
 						}
@@ -66,7 +66,7 @@ func TestDarwinThickPreservesColorGlyphs(t *testing.T) {
 	l := s.Layout(Params{Text: "🎉", Style: Style{Size: 24}})
 	g := l.Lines[0].Glyphs[0]
 	pixels := func(shade Shade) []byte {
-		img := s.Glyph(g.Font, g.ID, 2, 0, shade, false)
+		img := s.Glyph(g.Font, g.ID, 2, 0, shade, false, true)
 		if !img.OK || !img.Colored {
 			t.Fatal("missing color emoji")
 		}
