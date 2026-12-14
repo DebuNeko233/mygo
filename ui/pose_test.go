@@ -14,7 +14,7 @@ func TestPoseMovesInFramesThatOnlyPaint(t *testing.T) {
 		if lifted {
 			p = Pose{X: 100, Fade: 0.5}
 		}
-		card = coreBox(c).Size(40, 40).Background(RGB(255, 0, 0)).AnimatePose(p, Animation{Duration: 100 * time.Millisecond, Ease: Linear})
+		card = coreBox(c).Size(40, 40).Background(RGB(255, 0, 0)).Role(RoleButton).Label("Moving card").AnimatePose(p, Animation{Duration: 100 * time.Millisecond, Ease: Linear})
 		if card.Clicked() {
 			clicks++
 		}
@@ -32,6 +32,10 @@ func TestPoseMovesInFramesThatOnlyPaint(t *testing.T) {
 	if w := card.st.world; !w.Set || w.X < 49 || w.X > 51 {
 		t.Fatalf("halfway, the card shows at %+v", w)
 	}
+	// Accessibility follows the painted pose between layout commits too.
+	if a, ok := tt.AccessByRole(RoleButton, "Moving card"); !ok || a.Bounds.X < 49 || a.Bounds.X > 51 {
+		t.Fatalf("halfway, accessibility reports %+v, found %v", a.Bounds, ok)
+	}
 	// The pointer finds it where it shows.
 	tt.ClickAt(70, 20)
 	if clicks != 1 {
@@ -47,6 +51,36 @@ func TestPoseMovesInFramesThatOnlyPaint(t *testing.T) {
 	}
 	if w := card.st.world; w.X != 100 {
 		t.Errorf("in place, the card shows at %+v", w)
+	}
+}
+
+// Assistive geometry follows a paint-only pose through its parent's clip,
+// including the point at which none of the moving control remains visible.
+func TestPoseAccessClipsBetweenBuilds(t *testing.T) {
+	moved := false
+	tt := newRepaintTester(func(c *context) {
+		p := Pose{}
+		if moved {
+			p.X = 100
+		}
+		coreBox(c).Size(60, 40).Clip().Children(func() {
+			coreBox(c).Size(40, 40).Role(RoleButton).Label("Moving card").AnimatePose(p, Animation{Duration: 100 * time.Millisecond, Ease: Linear})
+		})
+	})
+	moved = true
+	tt.rt.requestFrame()
+	tt.frame(0)
+	builds := tt.builds
+	tt.frame(50 * time.Millisecond)
+	if a, ok := tt.AccessByRole(RoleButton, "Moving card"); !ok || a.Offscreen || a.Bounds.X < 49 || a.Bounds.X > 51 || a.Bounds.W < 9 || a.Bounds.W > 11 {
+		t.Fatalf("partly clipped: %+v, found %v", a, ok)
+	}
+	tt.frame(100 * time.Millisecond)
+	if a, ok := tt.AccessByRole(RoleButton, "Moving card"); !ok || !a.Offscreen || a.Bounds.W > 0 {
+		t.Fatalf("fully clipped: %+v, found %v", a, ok)
+	}
+	if tt.builds != builds {
+		t.Fatal("reading moving geometry rebuilt the view")
 	}
 }
 

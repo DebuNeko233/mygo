@@ -101,13 +101,14 @@ const (
 	comRelease        = 2
 
 	// IDWriteFactory
-	factoryGetSystemFontCollection = 3
-	factoryRegisterFontFileLoader  = 13
-	factoryCreateRenderingParams   = 10
-	factoryCreateTextFormat        = 15
-	factoryCreateTypography        = 16
-	factoryCreateTextLayout        = 18
-	factoryCreateGlyphRunAnalysis  = 23
+	factoryGetSystemFontCollection  = 3
+	factoryRegisterFontFileLoader   = 13
+	factoryUnregisterFontFileLoader = 14
+	factoryCreateRenderingParams    = 10
+	factoryCreateTextFormat         = 15
+	factoryCreateTypography         = 16
+	factoryCreateTextLayout         = 18
+	factoryCreateGlyphRunAnalysis   = 23
 	// IDWriteFactory2
 	factory2GetSystemFontFallback  = 26
 	factory2CreateFallbackBuilder  = 27
@@ -234,6 +235,7 @@ const (
 	renderingModeDownsampled      = 7 // DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC_DOWNSAMPLED
 	measuringModeNatural          = 0
 	gridFitModeDefault            = 0
+	gridFitModeDisabled           = 1
 	antialiasModeClearType        = 0
 	antialiasModeGrayscale        = 1
 	outlineThresholdAntialiased   = 0
@@ -1702,6 +1704,23 @@ func eighths(v float32) float32 { return float32(math.Ceil(float64(v)*8-0.5)) / 
 func (e *dwrite) baseline(y float32) float32 { return float32(math.Round(float64(y))) }
 
 func (e *dwrite) glyph(f *Font, id uint32, scale, dx float32, _ Shade, subpixel bool) bitmap {
+	return e.hinted(f, id, scale, dx, subpixel, true)
+}
+
+// unhintedGlyph is glyph with outlines as they are, not fitted to the
+// pixel grid: natural symmetric rendering fits their heights to whole
+// pixels, so that glyphs a transform scales would grow by whole pixels
+// (#2708). Aliased glyphs stay fitted, as aliased text is. DirectWrite
+// still draws them at whole pixels per em for fonts that ask for it in
+// their head table, as Segoe UI does, so they grow with the scale in
+// steps of a pixel of em, not smoothly.
+func (e *dwrite) unhintedGlyph(f *Font, id uint32, scale, dx float32, _ Shade, subpixel bool) bitmap {
+	return e.hinted(f, id, scale, dx, subpixel, false)
+}
+
+// hinted is glyph, grid fitted as DirectWrite recommends if hint, else
+// not at all (with IDWriteFactory2, from Windows 8.1).
+func (e *dwrite) hinted(f *Font, id uint32, scale, dx float32, subpixel, hint bool) bitmap {
 	e.settings()
 	index := uint16(id)
 	var advance float32
@@ -1715,6 +1734,9 @@ func (e *dwrite) glyph(f *Font, id uint32, scale, dx float32, _ Shade, subpixel 
 		}
 	}
 	mode, gridFit := e.mode(f, scale)
+	if !hint && mode != renderingModeAliased {
+		gridFit = gridFitModeDisabled
+	}
 	subpixel = subpixel && e.clearType
 	a, r, ok := e.analyzeAs(&run, dx, 0, mode, gridFit, subpixel)
 	if !ok {
@@ -2442,3 +2464,44 @@ func (e *dwrite) forgetFonts() {
 
 // releaseFonts releases the faces of the Fonts nothing refers to.
 func (e *dwrite) releaseFonts() { e.releaseDead(release) }
+
+// close releases what the engine holds of DirectWrite once its System is
+// unreachable (engineCloser): its text formats, font fallbacks, faces and
+// rendering parameters, the app's fonts it registered with their
+// collection and loader, which it unregisters, the system's collection
+// and its references to the factory, which DirectWrite shares.
+func (e *dwrite) close() {
+	e.forgetFonts()
+	e.closeFonts(release)
+	for _, f := range e.formats {
+		release(f)
+	}
+	clear(e.formats)
+	for _, fb := range e.fallbacks {
+		release(fb)
+	}
+	clear(e.fallbacks)
+	for _, face := range e.faces {
+		release(face.face)
+	}
+	clear(e.faces)
+	release(e.params)
+	release(e.custom)
+	for _, f := range e.app {
+		release(f.file)
+		for _, g := range f.given {
+			release(g.ref)
+		}
+	}
+	e.app = nil
+	if e.loader != 0 {
+		call(e.factory, factoryUnregisterFontFileLoader, e.loader)
+		release(e.loader)
+	}
+	release(e.system)
+	for _, f := range []uintptr{e.factory5, e.factory3, e.factory2, e.factory} {
+		release(f)
+	}
+	e.params, e.custom, e.loader, e.system = 0, 0, 0, 0
+	e.factory, e.factory2, e.factory3, e.factory5 = 0, 0, 0, 0
+}

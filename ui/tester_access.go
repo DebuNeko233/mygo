@@ -209,7 +209,14 @@ func (t *Tester) accessEach(fn func(r Role, n *platform.AccessNode, info func() 
 				sid = mapped
 			}
 			if s := t.rt.states[sid]; s != nil {
-				a.Bounds = t.rt.windowRect(Rect{s.vx, s.vy, s.vw, s.vh})
+				bounds := Rect{s.vx, s.vy, s.vw, s.vh}
+				if s.reposed && !s.invisible {
+					// Paint-only frames move poses without committing layout.
+					// Keep clipping, but follow the element's current transform.
+					bounds = t.rt.visibleWithin(s, [4]float32{})
+					a.Offscreen = (bounds.W <= 0 || bounds.H <= 0) && s.w > 0 && s.h > 0
+				}
+				a.Bounds = t.rt.windowRect(bounds)
 			} else {
 				a.Bounds = t.rt.clippedAccessBounds(tree, n, a.Bounds)
 			}

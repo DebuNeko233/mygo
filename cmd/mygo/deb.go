@@ -21,6 +21,12 @@ import (
 
 // Linux configures Linux packaging.
 type Linux struct {
+	// InstallDirName names the application directory, independently of Slug:
+	// /opt/<installDirName> in packages and ~/.local/<installDirName> in
+	// install.sh. Empty preserves /opt/<slug> and ~/.local/<slug>.app.
+	// Package names, executable names, desktop IDs and update assets keep Slug.
+	InstallDirName string `json:"installDirName"`
+
 	// Maintainer of the Debian and RPM packages and of the PKGBUILD,
 	// "Name <email>" (default: the author in package.json, else the app's
 	// name).
@@ -30,6 +36,9 @@ type Linux struct {
 	Comment string `json:"comment"`
 	// Categories of the desktop entry (default Utility).
 	Categories []string `json:"categories"`
+	// Actions are fixed launcher commands in the desktop entry. Each starts
+	// the application's executable with Args, including before it is running.
+	Actions []LinuxDesktopAction `json:"actions"`
 	// Depends lists packages the app needs besides GTK and WebKitGTK, by
 	// package format or as a list of Debian packages mapped to Arch Linux
 	// and RPM where known.
@@ -51,6 +60,14 @@ type Linux struct {
 	// always written, as install.sh updates the app from it and the
 	// PKGBUILD packages it; an empty list writes it alone.
 	Formats []string `json:"formats"`
+}
+
+// LinuxDesktopAction is an action group of the Freedesktop desktop entry.
+type LinuxDesktopAction struct {
+	ID   string   `json:"id"`
+	Name string   `json:"name"`
+	Args []string `json:"args"`
+	Icon string   `json:"icon"`
 }
 
 // linuxFormats are the packages linux.formats chooses from.
@@ -148,7 +165,7 @@ func debVersion(v string) string {
 }
 
 // writeDeb packages the Linux app in stage, the executable name and the
-// files next to it, as a Debian package: the app in /opt/<name>, a link in
+// files next to it, as a Debian package: the app in /opt/<installDirName>, a link in
 // /usr/bin for each name of linux.command, its desktop entry and icons. It
 // returns the package's path.
 func writeDeb(c *Config, stage, name, goarch string, app []string) (string, error) {
@@ -157,7 +174,7 @@ func writeDeb(c *Config, stage, name, goarch string, app []string) (string, erro
 		return "", fmt.Errorf("no Debian architecture for %s", goarch)
 	}
 	data := newTarGz()
-	opt := "opt/" + name
+	opt := "opt/" + c.linuxInstallDirName()
 	for _, dir := range []string{"opt", opt, "usr", "usr/share", "usr/share/applications"} {
 		data.dir(dir)
 	}
@@ -269,7 +286,7 @@ func writeDeb(c *Config, stage, name, goarch string, app []string) (string, erro
 }
 
 // optEntries returns the entries of app, the executable name and the files
-// next to it, that packages install in /opt/<name>: all but the desktop
+// next to it, that packages install in /opt/<installDirName>: all but the desktop
 // entry, the icon and the MIME package, which they install where desktops
 // look for them.
 func optEntries(app []string, name string) []string {

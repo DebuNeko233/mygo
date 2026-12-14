@@ -141,6 +141,7 @@ var (
 	cfAbsoluteTimeGetCurrent      func() float64
 	cfRunLoopTimerCreate          func(alloc uintptr, fireDate, interval float64, flags uint64, order int, callout uintptr, ctx *cfTimerContext) uintptr
 	cfRunLoopTimerSetNextFireDate func(timer uintptr, date float64)
+	cfRunLoopTimerSetTolerance    func(timer uintptr, tolerance float64)
 	cfRunLoopAddTimer             uintptr
 	cfRunLoopGetMain              uintptr
 	cfRunLoopTimerInvalidate      uintptr
@@ -198,6 +199,7 @@ func load() error {
 		timeNow := sym(cf, "CFAbsoluteTimeGetCurrent")
 		timerCreate := sym(cf, "CFRunLoopTimerCreate")
 		timerSetNext := sym(cf, "CFRunLoopTimerSetNextFireDate")
+		timerSetTol := sym(cf, "CFRunLoopTimerSetTolerance")
 		cfRunLoopAddTimer = sym(cf, "CFRunLoopAddTimer")
 		cfRunLoopGetMain = sym(cf, "CFRunLoopGetMain")
 		cfRunLoopTimerInvalidate = sym(cf, "CFRunLoopTimerInvalidate")
@@ -216,6 +218,7 @@ func load() error {
 		purego.RegisterFunc(&cfAbsoluteTimeGetCurrent, timeNow)
 		purego.RegisterFunc(&cfRunLoopTimerCreate, timerCreate)
 		purego.RegisterFunc(&cfRunLoopTimerSetNextFireDate, timerSetNext)
+		purego.RegisterFunc(&cfRunLoopTimerSetTolerance, timerSetTol)
 		commonModes = *(*uintptr)(ptr(modes))
 		trimCallback = purego.NewCallback(func(timer, info uintptr) {
 			if r := trimTimers[info]; r != nil {
@@ -409,7 +412,9 @@ type formatState struct {
 	backdrop           [2]texture
 	// clear is a texel of the frame's color, cleared to it, which a frame
 	// drawn in part copies over what it redraws (see clearArea).
-	clear id
+	clear      id
+	clearColor scene.Color
+	clearValid bool
 	// effects are the pipelines of the effects drawn, made as first drawn.
 	effects map[*scene.Effect]*effectPipe
 }
@@ -1565,6 +1570,9 @@ func (r *Renderer) begin(cb, target id, load uintptr, s *scene.Scene, b *gpu.Bui
 // the color to the target's format as it does then.
 func (r *Renderer) clearTexel(cb id, s *scene.Scene) {
 	f := r.cur
+	if f.clear != 0 && f.clearValid && f.clearColor == s.Clear {
+		return
+	}
 	if f.clear == 0 {
 		if f.clear = r.newTexture(1, 1, f.format, usageRenderTarget|usageShaderRead, nil, 0); f.clear == 0 {
 			return
@@ -1578,6 +1586,7 @@ func (r *Renderer) clearTexel(cb id, s *scene.Scene) {
 	c := s.Clear.Premul(1)
 	msgSetClearColor(ca, sel("setClearColor:"), mtlClearColor{float64(c[0]), float64(c[1]), float64(c[2]), float64(c[3])})
 	send(send(cb, "renderCommandEncoderWithDescriptor:", rpd), "endEncoding")
+	f.clearColor, f.clearValid = s.Clear, true
 }
 
 // clearArea encodes, into the frame's pass begun with its target loaded,
@@ -1756,6 +1765,9 @@ func (r *Renderer) Ready(wake func()) bool {
 	return false
 }
 
+// ReadyOnMainThread reports the callback affinity of Ready on desktops.
+func (*Renderer) ReadyOnMainThread() bool { return runtime.GOOS != "ios" }
+
 func or(a, b id) id {
 	if a != 0 {
 		return a
@@ -1835,6 +1847,7 @@ func (r *Renderer) render(s *scene.Scene) error {
 	}
 	r.diff.Wide = r.wide
 	damage, known := r.diff.Diff(s)
+
 	if known && len(damage) == 0 && !sync {
 		r.redrew = redrewNothing
 		return nil
@@ -2103,10 +2116,15 @@ func (r *Renderer) armTrim() {
 	}
 }
 
-// setTrimTimer has the trim timer fire at at.
+// setTrimTimer has the trim timer fire at at, with 10% tolerance so macOS
+// can coalesce the idle cleanup wakeup with other system wakeups.
 func (r *Renderer) setTrimTimer(at time.Time) {
 	r.trimAt, r.trimArmed = at, true
-	cfRunLoopTimerSetNextFireDate(r.trimTimer, cfAbsoluteTimeGetCurrent()+time.Until(at).Seconds())
+	wait := time.Until(at).Seconds()
+	cfRunLoopTimerSetNextFireDate(r.trimTimer, cfAbsoluteTimeGetCurrent()+wait)
+	if cfRunLoopTimerSetTolerance != nil && wait > 0 {
+		cfRunLoopTimerSetTolerance(r.trimTimer, wait*0.1)
+	}
 }
 
 // trimIfIdle trims the drawables if the window drew nothing for the time

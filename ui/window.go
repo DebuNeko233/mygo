@@ -5,6 +5,8 @@ import (
 	"log"
 	"os"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo/i18n"
@@ -115,8 +117,9 @@ func (v *Content) AttachContent(conn *surface.Conn) {
 		devAttach(h)
 	}
 	h.watchFonts()
-	// Load the fonts while the window shows up.
+	// Load the fonts, and make the GPU's device, while the window shows up.
 	go text.Shared().Preload()
+	h.startGPU()
 	h.requestFrame()
 }
 
@@ -130,6 +133,11 @@ type windowHost struct {
 	// objects to draw into, since SurfaceRenew (renewableRenderer): the
 	// next makeGPU attaches it to the new ones.
 	parked renewableRenderer
+	// gpuWaiting tells that frames draw in memory while what the GPU
+	// renderer needs is made off the main thread (prepareGPU), and
+	// gpuAsked that the window asked for it, which it does once.
+	gpuWaiting, gpuAsked bool
+
 	// gpuTried tells that the first frame tried the GPU, onGPU that its
 	// renderer drew on a GPU, degraded that one drawing in software took
 	// its place, and gpuSince when the renderer was made. After a failure,
@@ -191,6 +199,7 @@ type windowHost struct {
 	waitingOn    displayWaiter
 	waitedAt     time.Time
 	wake         func()
+	wakeOnMain   func()
 	displayReady func()
 	// refresh paces the frames drawn in memory on a surface that shows
 	// them at once (platform.RefreshSurface); nil until one is.
@@ -328,6 +337,13 @@ func (h *windowHost) rightToLeft() bool { return h.conn.RightToLeft != nil && h.
 // newGPU makes the GPU renderer of a surface; tests replace it.
 var newGPU = newGPURenderer
 
+// prepareGPU, where the platform has it, reports whether what the GPU
+// renderers need, that is slow to make, is made: where it is not, it makes
+// it off the main thread, and ready, unless nil, runs once it is, or failed
+// to be, on any goroutine. Windows sets it: the first D3D11CreateDevice of
+// a process takes up to a second on some drivers (#2688).
+var prepareGPU func(ready func()) bool
+
 // event handles an event of the surface, noting when it asks for a frame:
 // only then may renderers draw (OpenGL's context is current only then).
 func (h *windowHost) event(ev platform.SurfaceEvent) bool {
@@ -363,8 +379,8 @@ func (h *windowHost) event(ev platform.SurfaceEvent) bool {
 			h.releaseParked()
 			h.requestFrame()
 		}
-		if touchSystem != nil {
-			touchSystem(h.rt, ev)
+		if touch := touchFuncs.Load(); touch != nil {
+			touch.system(h.rt, ev)
 		}
 		return false
 	}
@@ -425,8 +441,19 @@ func (h *windowHost) waitDisplay(at time.Time) bool {
 			p.FrameNow()
 		}
 		h.wake = func() { h.conn.Post(h.displayReady) }
+		h.wakeOnMain = func() {
+			if !h.framing && !h.rt.inFrame {
+				h.displayReady()
+			} else {
+				h.conn.Post(h.displayReady)
+			}
+		}
 	}
-	if w.Ready(h.wake) {
+	wake := h.wake
+	if main, ok := w.(interface{ ReadyOnMainThread() bool }); ok && main.ReadyOnMainThread() {
+		wake = h.wakeOnMain
+	}
+	if w.Ready(wake) {
 		return false
 	}
 	h.waiting, h.waitingOn, h.waitedAt = true, w, at
@@ -524,6 +551,16 @@ func (h *windowHost) present(s *scene.Scene) {
 	if s.Width <= 0 || s.Height <= 0 {
 		return
 	}
+	if h.rt.hiddenAsked && h.occluded() {
+		// Hidden views still build once to release their resources. Keep
+		// that cleanup scene available to captures, but not on the surface:
+		// the window server may still be animating its last visible picture.
+		if !h.framing {
+			h.requestFrame()
+			h.unshown = true
+		}
+		return
+	}
 	if s.Background != h.background {
 		h.background = s.Background
 		if b, ok := h.conn.Surface.(platform.BackgroundSurface); ok {
@@ -539,6 +576,8 @@ func (h *windowHost) present(s *scene.Scene) {
 	}
 	due := !h.retryAt.IsZero() && !time.Now().Before(h.retryAt)
 	switch {
+	case !h.gpuTried && h.waitGPU():
+		// Drawn in memory, and shown, while the device is made.
 	case !h.gpuTried || h.gpu == nil && due:
 		h.makeGPU()
 	case due && h.degraded:
@@ -621,6 +660,9 @@ func (h *windowHost) idle() {
 	}
 	h.soft.Release()
 	h.rt.text.ReleaseShaping()
+	if r, ok := h.gpu.(interface{ TrimIdleImages() }); ok {
+		r.TrimIdleImages()
+	}
 	if s, ok := h.conn.Surface.(platform.IdleSurface); ok {
 		s.Idle()
 	}
@@ -734,6 +776,59 @@ func (h *windowHost) makeGPU() {
 	}
 }
 
+// startGPU starts making what the GPU renderer needs that is slow to
+// make (prepareGPU), off the main thread, as the window is attached: it is
+// then made while the window and its first frame are, rather than after.
+func (h *windowHost) startGPU() {
+	if h.preparesGPU() {
+		prepareGPU(nil)
+	}
+}
+
+// waitGPU reports whether the frame draws in memory while what the GPU
+// renderer needs is made off the main thread, as it may be for the first
+// frame: that frame then shows the window at once rather than hold it back
+// (the window shows once a frame reaches it), and the frame drawn once it
+// is made draws with the GPU. The renderers draw the same pixels as in
+// memory, so only the time the window takes to show changes.
+func (h *windowHost) waitGPU() bool {
+	if h.gpuWaiting || h.gpuAsked {
+		return h.gpuWaiting
+	}
+	h.gpuAsked = true
+	if !h.preparesGPU() {
+		return false
+	}
+	if n := h.conn.Surface.Native(); n == (platform.SurfaceNative{}) || n.Composed ||
+		prepareGPU(func() { h.conn.Post(h.gpuReady) }) {
+		// What draws in memory in a composed window, through
+		// DirectComposition, needs the device too.
+		return false
+	}
+	h.gpuWaiting = true
+	return true
+}
+
+// preparesGPU reports whether what the GPU renderer needs is made off the
+// main thread (prepareGPU).
+func (h *windowHost) preparesGPU() bool {
+	return prepareGPU != nil && h.conn.Post != nil && os.Getenv("MYGO_GPU") != "0"
+}
+
+// gpuReady draws the window again, on the main thread, once what its GPU
+// renderer needs is made (waitGPU).
+func (h *windowHost) gpuReady() {
+	h.gpuWaiting = false
+	if h.detached {
+		return
+	}
+	if h.conn.Invalidate != nil {
+		h.invalidate()
+	} else {
+		h.requestFrame()
+	}
+}
+
 // attachParked returns the renderer kept since SurfaceRenew, drawing
 // into the surface's new native objects n, and nil when there is none or
 // it cannot: then it is released, and a new one made.
@@ -767,7 +862,7 @@ func (h *windowHost) tellOccluded() {
 // The first frame makes its GPU renderer as it paints rather than as it
 // presents, to tell.
 func (h *windowHost) accelerated() bool {
-	if h.framing && !h.gpuTried {
+	if h.framing && !h.gpuTried && !h.waitGPU() {
 		h.makeGPU()
 	}
 	h.told, h.asked = h.gpu != nil && !software(h.gpu), true
@@ -800,14 +895,13 @@ func (h *windowHost) retryLater() {
 }
 
 // capture renders the last frame in memory: built now where none was yet,
-// or where one waits for the window to show (holdFrame, waitsOutOfSight),
-// so that a window out of sight shows what it shows now; or where the
+// or when a frame is pending, so capture includes the latest state; or where the
 // glyph atlases, which every window shares, moved or forgot the glyphs it
 // draws since it was painted, as another window making room in them does
 // (System.MakeRoom), as repaintParts tells: its text would show what took
 // their places (#1920). Within a frame, runFrame builds none.
 func (h *windowHost) capture() (int, int, []byte) {
-	if h.last == nil || h.rt.held || h.waitsOutOfSight() || atlasGenerations(h.last) != h.rt.atlases {
+	if h.last == nil || h.rt.held || h.frameAsked && !h.unshown || atlasGenerations(h.last) != h.rt.atlases {
 		h.rt.runFrame()
 	}
 	s := h.last
@@ -1025,15 +1119,28 @@ func (h *windowHost) titleBarDoubleClicked() {
 }
 
 func (h *windowHost) setMaximizeButton(r Rect) {
-	if placeMaximizeButton != nil {
-		placeMaximizeButton(h, r)
+	if place := placeMaximizeButton.Load(); place != nil {
+		(*place)(h, r)
 	}
 }
 
-// placeMaximizeButton is sendMaximizeButton once a view marked a maximize
-// button (MaximizeButton): apps that mark none don't link the backends'
-// side of it.
-var placeMaximizeButton func(h *windowHost, r Rect)
+// maximizeButtonPlacer is sendMaximizeButton once a view marked a
+// maximize button (MaximizeButton): apps that mark none don't link the
+// backends' side of it.
+type maximizeButtonPlacer func(h *windowHost, r Rect)
+
+var (
+	placeMaximizeButton atomic.Pointer[maximizeButtonPlacer]
+	linkMaximizeOnce    sync.Once
+)
+
+// linkMaximizeButton links the backends' side of the maximize button.
+func linkMaximizeButton() {
+	linkMaximizeOnce.Do(func() {
+		place := maximizeButtonPlacer(sendMaximizeButton)
+		placeMaximizeButton.Store(&place)
+	})
+}
 
 func sendMaximizeButton(h *windowHost, r Rect) {
 	if s, ok := h.conn.Surface.(platform.MaximizeButtonSurface); ok {

@@ -98,6 +98,10 @@ func TestNestedCanvas(t *testing.T) {
 // canvas from its scene, as a renderer does that has not its texture: one
 // made anew, or one that freed its textures while the window was idle.
 func canvasHost(t *testing.T, draw func(cp *Painter), over func(p *Painter, r Rect)) *occludedHost {
+	return canvasHostPaint(t, draw, over, (*Canvas).Draw)
+}
+
+func canvasHostPaint(t *testing.T, draw func(cp *Painter), over func(p *Painter, r Rect), paint func(*Canvas, *Painter, func(*Painter))) *occludedHost {
 	t.Setenv("MYGO_GPU", "")
 	newGPU = func(platform.SurfaceNative) (gpuRenderer, error) { return &testGPU{}, nil }
 	t.Cleanup(func() { newGPU = newGPURenderer })
@@ -110,7 +114,7 @@ func canvasHost(t *testing.T, draw func(cp *Painter), over func(p *Painter, r Re
 		coreBox(c).Size(200, 100).Background(RGB(255, 255, 255)).Draw(func(p *Painter, r Rect) {
 			if !drawn {
 				drawn = true
-				cv.Draw(p, draw)
+				paint(cv, p, draw)
 			}
 			p.Image(cv.Bitmap(), r, FillBox)
 			if over != nil {
@@ -134,39 +138,46 @@ func canvasShape(p *Painter, n int, c Color) {
 // (System.MakeRoom), which moves or forgets what that frame does not draw:
 // the canvas's scene would draw what took their places.
 func TestCanvasKeepsGlyphs(t *testing.T) {
-	for name, draw := range map[string]func(cp *Painter){
-		"text":  func(cp *Painter) { cp.Text(4, 30, "Hello, world", 20, RGB(0, 0, 0)) },
-		"shape": func(cp *Painter) { canvasShape(cp, 0, RGB(200, 0, 0)) },
+	for mode, paint := range map[string]func(*Canvas, *Painter, func(*Painter)){
+		"Draw":       (*Canvas).Draw,
+		"DrawCached": (*Canvas).DrawCached,
 	} {
-		t.Run(name, func(t *testing.T) {
-			first := canvasHost(t, draw, nil)
-			first.frame()
-			_, _, want := first.capture()
+		t.Run(mode, func(t *testing.T) {
+			for name, draw := range map[string]func(cp *Painter){
+				"text":  func(cp *Painter) { cp.Text(4, 30, "Hello, world", 20, RGB(0, 0, 0)) },
+				"shape": func(cp *Painter) { canvasShape(cp, 0, RGB(200, 0, 0)) },
+			} {
+				t.Run(name, func(t *testing.T) {
+					first := canvasHostPaint(t, draw, nil, paint)
+					first.frame()
+					_, _, want := first.capture()
 
-			b := canvasHost(t, draw, nil)
-			b.frame()
-			// Another window drawing more glyphs than the atlas has room
-			// for, at new sizes each frame (see TestCaptureAfterAtlasMoved).
-			size := float32(40)
-			a := newDrawingHost(t, func(p *Painter, r Rect) {
-				for s := size; s < size+40; s += 4 {
-					for c := '!'; c <= '~'; c++ {
-						p.Text(r.X, r.Y+40, string(c), s, RGB(0, 0, 0))
+					b := canvasHostPaint(t, draw, nil, paint)
+					b.frame()
+					// Another window drawing more glyphs than the atlas has room
+					// for, at new sizes each frame (see TestCaptureAfterAtlasMoved).
+					size := float32(40)
+					a := newDrawingHost(t, func(p *Painter, r Rect) {
+						for s := size; s < size+40; s += 4 {
+							for c := '!'; c <= '~'; c++ {
+								p.Text(r.X, r.Y+40, string(c), s, RGB(0, 0, 0))
+							}
+						}
+					})
+					for range 20 {
+						a.frame()
+						if atlasGenerations(b.last) != b.rt.atlases {
+							break
+						}
+						size += 40
 					}
-				}
-			})
-			for range 20 {
-				a.frame()
-				if atlasGenerations(b.last) != b.rt.atlases {
-					break
-				}
-				size += 40
-			}
-			if atlasGenerations(b.last) == b.rt.atlases {
-				t.Fatal("the other window never made room in the atlases")
-			}
-			if _, _, got := b.capture(); !bytes.Equal(got, want) {
-				t.Error("drawn after the atlases moved, the canvas shows something else")
+					if atlasGenerations(b.last) == b.rt.atlases {
+						t.Fatal("the other window never made room in the atlases")
+					}
+					if _, _, got := b.capture(); !bytes.Equal(got, want) {
+						t.Error("drawn after the atlases moved, the canvas shows something else")
+					}
+				})
 			}
 		})
 	}
